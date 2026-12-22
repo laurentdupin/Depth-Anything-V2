@@ -39,13 +39,7 @@ class VulkanImage;
 
 #include <inferbridge/vulkan/declarations/vulkan_dispatch_resource.h>
 
-#include <inferbridge/vulkan/declarations/vulkan_external_capabilities_variant_1.h>
-
-struct VulkanProfileRange {
-    std::string name;
-    std::uint32_t begin = 0;
-    std::uint32_t end = 0;
-};
+#include <inferbridge/vulkan/declarations/vulkan_external_capabilities.h>
 
 struct VulkanComputeCapabilities {
     bool subgroup_arithmetic = false;
@@ -101,6 +95,10 @@ public:
     const VulkanExternalCapabilities& external_capabilities() const {
         return external_capabilities_;
     }
+    bool supports_float16() const { return compute_capabilities_.fp16; }
+    bool supports_packed_int8_dot() const {
+        return compute_capabilities_.packed_int8_dot;
+    }
     const VulkanComputeCapabilities& compute_capabilities() const {
         return compute_capabilities_;
     }
@@ -129,6 +127,7 @@ public:
         VulkanBuffer& destination,
         const void* data,
         std::size_t bytes);
+    void clear_profile();
     void upload(VulkanBuffer& destination, const void* data, std::size_t bytes);
     void download(
         const VulkanBuffer& source,
@@ -161,12 +160,6 @@ public:
         const std::uint32_t* spirv,
         std::size_t spirv_bytes,
         const std::vector<VkDescriptorType>& descriptor_types,
-        std::uint32_t push_constant_bytes);
-    VulkanPipeline create_pipeline(
-        const std::uint32_t* spirv,
-        std::size_t spirv_bytes,
-        const std::vector<VkDescriptorType>& descriptor_types,
-        const std::vector<VkAccessFlags>& descriptor_access,
         std::uint32_t push_constant_bytes);
 
     void dispatch(
@@ -252,9 +245,11 @@ private:
         VkDeviceSize bytes,
         VkBufferUsageFlags usage,
         VkMemoryPropertyFlags properties);
-    void copy_buffer(
+    void copy_buffer_raw(
         VkBuffer source,
         VkBuffer destination,
+        VkDeviceSize source_offset,
+        VkDeviceSize destination_offset,
         VkDeviceSize bytes);
     VkCommandBuffer begin_commands();
     VulkanSubmission submit_commands(
@@ -290,15 +285,8 @@ private:
         VulkanSubmission& submission) noexcept;
     void release() noexcept;
     void record_profile(
-        const VulkanPipeline& pipeline,
-        std::uint64_t ticks);
-    void record_profile(
         const std::string& name,
         std::uint64_t ticks);
-    void collect_batch_profile(
-        VkQueryPool query_pool,
-        std::uint32_t query_count,
-        const std::vector<VulkanProfileRange>& ranges) noexcept;
     void print_profile() const noexcept;
 
     struct ProfileStat {
@@ -311,6 +299,7 @@ private:
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     std::uint32_t required_cooperative_subgroup_size_ = 0;
+    bool subgroup_size_forced_ = false;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
@@ -319,17 +308,11 @@ private:
     VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
     VkQueryPool profile_query_pool_ = VK_NULL_HANDLE;
     bool profile_dispatches_ = false;
-    bool profile_dispatch_ranges_ = true;
     float timestamp_period_ns_ = 0.0f;
     VkDeviceSize max_uniform_buffer_range_ = 0;
     std::unordered_map<std::string, ProfileStat> profile_stats_;
     VkCommandBuffer batch_command_ = VK_NULL_HANDLE;
     bool batch_has_dispatch_ = false;
-    VkQueryPool batch_profile_query_pool_ = VK_NULL_HANDLE;
-    std::uint32_t batch_profile_query_count_ = 0;
-    std::vector<VulkanProfileRange> batch_profile_ranges_;
-    std::uint64_t profile_batch_index_ = 0;
-    std::uint64_t profile_skip_batches_ = 0;
     bool track_resource_hazards_ = true;
     std::vector<VulkanBatchedDescriptor> batch_descriptor_sets_;
     std::vector<VulkanDeferredBuffer> batch_deferred_buffers_;
@@ -355,6 +338,9 @@ private:
     std::atomic<std::uint64_t> tensor_upload_bytes_{0};
     std::atomic<std::uint64_t> tensor_download_bytes_{0};
     std::string device_name_;
+
+#include <inferbridge/vulkan/declarations/vulkan_context_batch_profile.h>
+#include <inferbridge/vulkan/declarations/vulkan_context_sequence.h>
 };
 
 }  // namespace dav2

@@ -36,7 +36,10 @@ DinoEncoder::DinoEncoder(
       weights_(weights),
       operators_(operators),
       precision_(precision),
-      force_fp32_attention_(force_fp32_attention) {
+      force_fp32_attention_(force_fp32_attention),
+      cooperative_(
+          precision == inferbridge::native::Precision::fp16 &&
+          context.compute_capabilities().cooperative_matrix_fp16) {
     switch (encoder_) {
         case DAV2_ENCODER_VITS:
             embedding_ = 384;
@@ -263,6 +266,12 @@ void DinoEncoder::linear(
     bool gelu) {
     const GpuTensor& weight = weights_.tensor(weight_name);
     const VulkanBuffer& bias = buffer(weights_, bias_name);
+    if (precision_ == inferbridge::native::Precision::fp16 && !cooperative_) {
+        operators_.linear_kernels().multiply_half(
+            output, input, weight.half_buffer, bias, rows, input_columns,
+            output_columns, gelu);
+        return;
+    }
     if (precision_ == inferbridge::native::Precision::fp16) {
         const char* disable_prepack =
             std::getenv("DAV2_DISABLE_MATRIX2_PREPACK");
@@ -289,17 +298,89 @@ void DinoEncoder::linear(
             rows >= 128 &&
             weight.int8_transposed_buffer.size() != 0 &&
             (disabled == nullptr || disabled[0] == '\0' || disabled[0] == '0');
-        operators_.linear_int8(
-            output, input,
-            transposed ? weight.int8_transposed_buffer : weight.int8_buffer,
-            weight.int8_scales, bias, rows, input_columns, output_columns,
-            gelu, transposed);
+        if (transposed) {
+            operators_.linear_int8(
+                output, input, weight.int8_transposed_buffer,
+                weight.int8_scales, bias, rows, input_columns, output_columns,
+                gelu, true);
+        } else {
+            operators_.linear_kernels().multiply_int8(
+                output, input, weight.int8_buffer, weight.int8_scales, bias,
+                rows, input_columns, output_columns, gelu);
+        }
         return;
     }
     operators_.linear(
         output, input, weight.buffer, bias,
         rows, input_columns, output_columns, gelu,
         linear_block16_, false, linear_vectorized_, linear_vector_tile_);
+}
+
+// output = residual + scale * linear(input)
+void DinoEncoder::linear_residual(
+    VulkanBuffer& output,
+    const VulkanBuffer& input,
+    VulkanBuffer& scratch,
+    const std::string& prefix,
+    const VulkanBuffer& residual,
+    const VulkanBuffer& scale,
+    std::uint32_t rows,
+    std::uint32_t input_columns) {
+    const std::string weight_name = prefix + ".weight";
+    const std::string bias_name = prefix + ".bias";
+    if (precision_ == inferbridge::native::Precision::fp16 && !cooperative_) {
+        operators_.linear_kernels().multiply_half(
+            output, input, weights_.tensor(weight_name).half_buffer,
+            buffer(weights_, bias_name), rows, input_columns, embedding_,
+            false, &residual, &scale);
+        return;
+    }
+    if (precision_ == inferbridge::native::Precision::fp32 &&
+        linear_vectorized_ &&
+        (linear_vector_tile_ == 8 || linear_vector_tile_ == 16)) {
+        operators_.linear_residual_wide(
+            output, input, linear_weight(weight_name),
+            buffer(weights_, bias_name), residual, scale, rows,
+            input_columns, embedding_, linear_vector_tile_,
+            linear_half_weight_);
+        return;
+    }
+    linear(
+        scratch, input, weight_name, bias_name, rows, input_columns,
+        embedding_, false);
+    operators_.add_scaled(
+        output, residual, scratch, scale, rows * embedding_, embedding_);
+}
+
+// output = linear(layer_norm(input))
+void DinoEncoder::normalized_linear(
+    VulkanBuffer& output,
+    const VulkanBuffer& input,
+    VulkanBuffer& normalized,
+    const std::string& norm_prefix,
+    const std::string& prefix,
+    std::uint32_t rows,
+    std::uint32_t output_columns,
+    bool gelu) {
+    const VulkanBuffer& norm_weight =
+        buffer(weights_, norm_prefix + ".weight");
+    const VulkanBuffer& norm_bias = buffer(weights_, norm_prefix + ".bias");
+    constexpr float epsilon = 1.0e-6f;
+    if (precision_ == inferbridge::native::Precision::int8 &&
+        !context_.compute_capabilities()
+            .cooperative_matrix_workgroup_int8_nv) {
+        const GpuTensor& weight = weights_.tensor(prefix + ".weight");
+        operators_.linear_kernels().multiply_int8(
+            output, input, weight.int8_buffer, weight.int8_scales,
+            buffer(weights_, prefix + ".bias"), rows, embedding_,
+            output_columns, gelu, &norm_weight, &norm_bias, epsilon);
+        return;
+    }
+    operators_.layer_norm(
+        normalized, input, norm_weight, norm_bias, rows, embedding_, epsilon);
+    linear(
+        output, normalized, prefix + ".weight", prefix + ".bias", rows,
+        embedding_, output_columns, gelu);
 }
 
 void DinoEncoder::prepare(
@@ -316,7 +397,167 @@ void DinoEncoder::prepare(
     } else if (!linear_tile_selected_) {
         weights_.retain_transformer_precision(precision_);
         linear_tile_selected_ = true;
+        if (cooperative_) {
+            select_half_route((width / 14) * (height / 14) + 1);
+        }
     }
+}
+
+DinoEncoder::BlockBuffers DinoEncoder::create_block_buffers(
+    std::uint32_t tokens) {
+    const VkDeviceSize bytes =
+        std::uint64_t(tokens) * embedding_ * sizeof(float);
+    BlockBuffers buffers;
+    buffers.current = context_.create_device_buffer(bytes);
+    buffers.next = context_.create_device_buffer(bytes);
+    buffers.normalized = context_.create_device_buffer(bytes);
+    buffers.query = context_.create_device_buffer(bytes);
+    buffers.attention = context_.create_device_buffer(bytes);
+    buffers.qkv = context_.create_device_buffer(bytes * 3);
+    buffers.hidden = context_.create_device_buffer(bytes * 4);
+    if (cooperative_ && !force_fp32_attention_) {
+        buffers.attention_scores = context_.create_device_buffer(
+            std::uint64_t(heads_) * tokens *
+            ((std::uint64_t(tokens) + 1) / 2) * sizeof(std::uint32_t));
+    }
+    return buffers;
+}
+
+// Cooperative matrices are not faster than the shared kernels on every device
+// that offers them, so time one block with each.
+void DinoEncoder::select_half_route(std::uint32_t tokens) {
+    BlockBuffers buffers = create_block_buffers(tokens);
+    const auto median = [&] {
+        std::array<double, 4> samples{};
+        for (double& sample : samples) {
+            const auto start = std::chrono::steady_clock::now();
+            context_.batch([&] {
+                for (std::uint32_t block = 0; block < 2; ++block) {
+                    encode_block(buffers, block, tokens);
+                }
+            });
+            sample = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+        }
+        // The first run also creates the pipelines.
+        std::sort(samples.begin() + 1, samples.end());
+        return samples[2];
+    };
+    const double cooperative_time = median();
+    cooperative_ = false;
+    cooperative_ = median() >= cooperative_time * 0.95;
+}
+
+// Runs one transformer block on buffers.current.
+void DinoEncoder::encode_block(
+    BlockBuffers& buffers, std::uint32_t block, std::uint32_t tokens) {
+    VulkanBuffer& current = buffers.current;
+    VulkanBuffer& next = buffers.next;
+    VulkanBuffer& normalized = buffers.normalized;
+    VulkanBuffer& query = buffers.query;
+    VulkanBuffer& attention = buffers.attention;
+    VulkanBuffer& qkv = buffers.qkv;
+    VulkanBuffer& hidden = buffers.hidden;
+    const char* disable_half_norm =
+        std::getenv("DAV2_DISABLE_FP16_LAYER_NORM_OUTPUT");
+    const bool half_normalized =
+        cooperative_ &&
+        (disable_half_norm == nullptr || disable_half_norm[0] == '\0' ||
+         disable_half_norm[0] == '0');
+    const char* disable_matrix2_prepack =
+        std::getenv("DAV2_DISABLE_MATRIX2_PREPACK");
+    const bool matrix2_prepack =
+        cooperative_ && tokens >= 128 &&
+        context_.compute_capabilities().cooperative_matrix_workgroup_nv &&
+        (disable_matrix2_prepack == nullptr ||
+         disable_matrix2_prepack[0] == '\0' ||
+         disable_matrix2_prepack[0] == '0');
+    const auto half_linear_weight = [&](const GpuTensor& tensor)
+        -> const VulkanBuffer& {
+        return matrix2_prepack
+            ? tensor.half_transposed_buffer : tensor.half_buffer;
+    };
+    const bool cooperative_attention = cooperative_ && !force_fp32_attention_;
+    if (half_normalized) {
+        operators_.layer_norm_fp16(
+            normalized, current,
+            buffer(weights_, block_name(block, ".norm1.weight")),
+            buffer(weights_, block_name(block, ".norm1.bias")),
+            tokens, embedding_, 1.0e-6f);
+        const GpuTensor& qkv_weight = weights_.tensor(
+            block_name(block, ".attn.qkv.weight"));
+        operators_.linear_fp16_half_input(
+            qkv, normalized, half_linear_weight(qkv_weight),
+            buffer(weights_, block_name(block, ".attn.qkv.bias")),
+            tokens, embedding_, embedding_ * 3,
+            matrix2_prepack);
+    } else {
+        normalized_linear(
+            qkv, current, normalized, block_name(block, ".norm1"),
+            block_name(block, ".attn.qkv"), tokens, embedding_ * 3,
+            false);
+    }
+    if (cooperative_attention) {
+        operators_.attention_cooperative(
+            attention, qkv, tokens, heads_, buffers.attention_scores);
+    } else {
+        operators_.attention_head64(attention, qkv, tokens, heads_);
+    }
+    linear_residual(
+        next, attention, query, block_name(block, ".attn.proj"),
+        current, buffer(weights_, block_name(block, ".ls1.gamma")),
+        tokens, embedding_);
+    std::swap(current, next);
+
+    if (cooperative_) {
+        const GpuTensor& fc1_weight = weights_.tensor(
+            block_name(block, ".mlp.fc1.weight"));
+        const GpuTensor& fc2_weight = weights_.tensor(
+            block_name(block, ".mlp.fc2.weight"));
+        const VulkanBuffer& fc1_bias =
+            buffer(weights_, block_name(block, ".mlp.fc1.bias"));
+        const VulkanBuffer& norm_weight =
+            buffer(weights_, block_name(block, ".norm2.weight"));
+        const VulkanBuffer& norm_bias =
+            buffer(weights_, block_name(block, ".norm2.bias"));
+        if (half_normalized) {
+            operators_.layer_norm_fp16(
+                normalized, current, norm_weight, norm_bias,
+                tokens, embedding_, 1.0e-6f);
+            operators_.linear_fp16_half_input_output_gelu(
+                hidden, normalized, half_linear_weight(fc1_weight),
+                fc1_bias, tokens, embedding_, embedding_ * 4,
+                matrix2_prepack);
+        } else {
+            operators_.layer_norm(
+                normalized, current, norm_weight, norm_bias,
+                tokens, embedding_, 1.0e-6f);
+            operators_.linear_fp16_half_output_gelu(
+                hidden, normalized, half_linear_weight(fc1_weight),
+                fc1_bias, tokens, embedding_, embedding_ * 4,
+                matrix2_prepack);
+        }
+        operators_.linear_fp16_half_input(
+            query, hidden, half_linear_weight(fc2_weight),
+            buffer(weights_, block_name(block, ".mlp.fc2.bias")),
+            tokens, embedding_ * 4, embedding_,
+            matrix2_prepack);
+        operators_.add_scaled(
+            next, current, query,
+            buffer(weights_, block_name(block, ".ls2.gamma")),
+            tokens * embedding_,
+            embedding_);
+    } else {
+        normalized_linear(
+            hidden, current, normalized, block_name(block, ".norm2"),
+            block_name(block, ".mlp.fc1"), tokens, embedding_ * 4,
+            true);
+        linear_residual(
+            next, hidden, query, block_name(block, ".mlp.fc2"),
+            current, buffer(weights_, block_name(block, ".ls2.gamma")),
+            tokens, embedding_ * 4);
+    }
+    std::swap(current, next);
 }
 
 EncoderOutput DinoEncoder::forward(
@@ -332,42 +573,9 @@ EncoderOutput DinoEncoder::forward(
     const std::uint32_t tokens =
         patch_width * patch_height + 1;
     prepare(width, height);
-    const std::uint64_t token_elements =
-        std::uint64_t(tokens) * embedding_;
-    const VkDeviceSize token_bytes = token_elements * sizeof(float);
-    const char* disable_half_norm =
-        std::getenv("DAV2_DISABLE_FP16_LAYER_NORM_OUTPUT");
-    const bool half_normalized =
-        precision_ == inferbridge::native::Precision::fp16 &&
-        (disable_half_norm == nullptr || disable_half_norm[0] == '\0' ||
-         disable_half_norm[0] == '0');
-    const char* disable_matrix2_prepack =
-        std::getenv("DAV2_DISABLE_MATRIX2_PREPACK");
-    const bool matrix2_prepack =
-        precision_ == inferbridge::native::Precision::fp16 &&
-        tokens >= 128 &&
-        context_.compute_capabilities().cooperative_matrix_workgroup_nv &&
-        (disable_matrix2_prepack == nullptr ||
-         disable_matrix2_prepack[0] == '\0' ||
-         disable_matrix2_prepack[0] == '0');
-    const auto half_linear_weight = [&](const GpuTensor& tensor)
-        -> const VulkanBuffer& {
-        return matrix2_prepack
-            ? tensor.half_transposed_buffer : tensor.half_buffer;
-    };
-
-    VulkanBuffer current = context_.create_device_buffer(token_bytes);
-    VulkanBuffer next = context_.create_device_buffer(token_bytes);
-    VulkanBuffer normalized = context_.create_device_buffer(
-        half_normalized ? token_bytes / 2 : token_bytes);
-    VulkanBuffer query = context_.create_device_buffer(token_bytes);
-    VulkanBuffer attention = context_.create_device_buffer(token_bytes);
-    VulkanBuffer qkv =
-        context_.create_device_buffer(token_bytes * 3);
-    VulkanBuffer hidden =
-        context_.create_device_buffer(
-            precision_ == inferbridge::native::Precision::fp16
-            ? token_bytes * 2 : token_bytes * 4);
+    BlockBuffers buffers = create_block_buffers(tokens);
+    VulkanBuffer& current = buffers.current;
+    const VkDeviceSize token_bytes = current.size();
     context_.batch([&] {
         const GpuTensor& patch_weight =
             weights_.tensor("pretrained.patch_embed.proj.weight");
@@ -386,23 +594,6 @@ EncoderOutput DinoEncoder::forward(
             embedding_,
             precision_);
     });
-    const inferbridge::native::Precision attention_precision =
-        force_fp32_attention_
-        ? inferbridge::native::Precision::fp32
-        : precision_ == inferbridge::native::Precision::int8
-            ? (context_.compute_capabilities().fp16
-                ? inferbridge::native::Precision::fp16
-                : inferbridge::native::Precision::fp32)
-            : precision_;
-    const VkDeviceSize attention_score_bytes =
-        attention_precision == inferbridge::native::Precision::fp16
-        ? std::uint64_t(heads_) * tokens *
-            ((std::uint64_t(tokens) + 1) / 2) *
-            sizeof(std::uint32_t)
-        : std::uint64_t(heads_) * tokens * tokens * sizeof(float);
-    VulkanBuffer attention_scores =
-        context_.create_device_buffer(attention_score_bytes);
-
     EncoderOutput result;
     result.features.reserve(4);
     result.patch_width = patch_width;
@@ -426,152 +617,7 @@ EncoderOutput DinoEncoder::forward(
         for (std::uint32_t block = block_begin;
              block < block_end;
              ++block) {
-            if (half_normalized) {
-                operators_.layer_norm_fp16(
-                    normalized, current,
-                    buffer(weights_, block_name(block, ".norm1.weight")),
-                    buffer(weights_, block_name(block, ".norm1.bias")),
-                    tokens, embedding_, 1.0e-6f);
-                const GpuTensor& qkv_weight = weights_.tensor(
-                    block_name(block, ".attn.qkv.weight"));
-                operators_.linear_fp16_half_input(
-                    qkv, normalized, half_linear_weight(qkv_weight),
-                    buffer(weights_, block_name(block, ".attn.qkv.bias")),
-                    tokens, embedding_, embedding_ * 3,
-                    matrix2_prepack);
-            } else {
-                operators_.layer_norm(
-                    normalized, current,
-                    buffer(weights_, block_name(block, ".norm1.weight")),
-                    buffer(weights_, block_name(block, ".norm1.bias")),
-                    tokens, embedding_, 1.0e-6f);
-                linear(
-                    qkv, normalized,
-                    block_name(block, ".attn.qkv.weight"),
-                    block_name(block, ".attn.qkv.bias"),
-                    tokens, embedding_, embedding_ * 3, false);
-            }
-            operators_.attention_head64(
-                attention,
-                qkv,
-                tokens,
-                heads_,
-                &attention_scores,
-                attention_precision);
-            if (precision_ == inferbridge::native::Precision::fp32 &&
-                linear_vectorized_ &&
-                (linear_vector_tile_ == 8 ||
-                 linear_vector_tile_ == 16)) {
-                operators_.linear_residual_wide(
-                    next,
-                    attention,
-                    linear_weight(block_name(block, ".attn.proj.weight")),
-                    buffer(weights_, block_name(block, ".attn.proj.bias")),
-                    current,
-                    buffer(weights_, block_name(block, ".ls1.gamma")),
-                    tokens,
-                    embedding_,
-                    embedding_,
-                    linear_vector_tile_,
-                    linear_half_weight_);
-            } else {
-                linear(
-                    query, attention,
-                    block_name(block, ".attn.proj.weight"),
-                    block_name(block, ".attn.proj.bias"),
-                    tokens, embedding_, embedding_, false);
-                operators_.add_scaled(
-                    next,
-                    current,
-                    query,
-                    buffer(weights_, block_name(block, ".ls1.gamma")),
-                    static_cast<std::uint32_t>(token_elements),
-                    embedding_);
-            }
-            std::swap(current, next);
-
-            if (half_normalized) {
-                operators_.layer_norm_fp16(
-                    normalized, current,
-                    buffer(weights_, block_name(block, ".norm2.weight")),
-                    buffer(weights_, block_name(block, ".norm2.bias")),
-                    tokens, embedding_, 1.0e-6f);
-            } else {
-                operators_.layer_norm(
-                    normalized, current,
-                    buffer(weights_, block_name(block, ".norm2.weight")),
-                    buffer(weights_, block_name(block, ".norm2.bias")),
-                    tokens, embedding_, 1.0e-6f);
-            }
-            const std::string fc1_weight_name =
-                block_name(block, ".mlp.fc1.weight");
-            const std::string fc1_bias_name =
-                block_name(block, ".mlp.fc1.bias");
-            if (precision_ == inferbridge::native::Precision::fp16) {
-                const GpuTensor& fc1_weight = weights_.tensor(fc1_weight_name);
-                if (half_normalized) {
-                    operators_.linear_fp16_half_input_output_gelu(
-                        hidden, normalized, half_linear_weight(fc1_weight),
-                        buffer(weights_, fc1_bias_name),
-                        tokens, embedding_, embedding_ * 4,
-                        matrix2_prepack);
-                } else {
-                    operators_.linear_fp16_half_output_gelu(
-                        hidden, normalized, half_linear_weight(fc1_weight),
-                        buffer(weights_, fc1_bias_name),
-                        tokens, embedding_, embedding_ * 4,
-                        matrix2_prepack);
-                }
-            } else {
-                linear(
-                    hidden, normalized, fc1_weight_name, fc1_bias_name,
-                    tokens, embedding_, embedding_ * 4, true);
-            }
-            if (precision_ == inferbridge::native::Precision::fp16) {
-                const std::string fc2_weight_name =
-                    block_name(block, ".mlp.fc2.weight");
-                const GpuTensor& fc2_weight = weights_.tensor(fc2_weight_name);
-                operators_.linear_fp16_half_input(
-                    query, hidden, half_linear_weight(fc2_weight),
-                    buffer(weights_, block_name(block, ".mlp.fc2.bias")),
-                    tokens, embedding_ * 4, embedding_,
-                    matrix2_prepack);
-                operators_.add_scaled(
-                    next, current, query,
-                    buffer(weights_, block_name(block, ".ls2.gamma")),
-                    static_cast<std::uint32_t>(token_elements),
-                    embedding_);
-            } else if (precision_ == inferbridge::native::Precision::fp32 &&
-                linear_vectorized_ &&
-                (linear_vector_tile_ == 8 ||
-                 linear_vector_tile_ == 16)) {
-                operators_.linear_residual_wide(
-                    next,
-                    hidden,
-                    linear_weight(block_name(block, ".mlp.fc2.weight")),
-                    buffer(weights_, block_name(block, ".mlp.fc2.bias")),
-                    current,
-                    buffer(weights_, block_name(block, ".ls2.gamma")),
-                    tokens,
-                    embedding_ * 4,
-                    embedding_,
-                    linear_vector_tile_,
-                    linear_half_weight_);
-            } else {
-                linear(
-                    query, hidden,
-                    block_name(block, ".mlp.fc2.weight"),
-                    block_name(block, ".mlp.fc2.bias"),
-                    tokens, embedding_ * 4, embedding_, false);
-                operators_.add_scaled(
-                    next,
-                    current,
-                    query,
-                    buffer(weights_, block_name(block, ".ls2.gamma")),
-                    static_cast<std::uint32_t>(token_elements),
-                    embedding_);
-            }
-            std::swap(current, next);
+            encode_block(buffers, block, tokens);
 
             if (capture_index < 4 && block == capture_[capture_index]) {
                 VulkanBuffer feature =

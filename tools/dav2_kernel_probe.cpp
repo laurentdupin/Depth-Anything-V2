@@ -114,12 +114,8 @@ float half_value(std::uint16_t bits) {
 void softmax(dav2::VulkanContext& context, const std::vector<std::uint32_t>& old_code,
              const std::vector<std::uint32_t>& new_code, bool half) {
     const std::vector<VkDescriptorType> types(half ? 1 : 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-    const auto access =
-        half ? std::vector<VkAccessFlags>{VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT}
-             : std::vector<VkAccessFlags>{VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-    auto original = context.create_pipeline(old_code.data(), old_code.size() * 4, types, access, 8);
-    auto candidate =
-        context.create_pipeline(new_code.data(), new_code.size() * 4, types, access, 8);
+    auto original = context.create_pipeline(old_code.data(), old_code.size() * 4, types, 8);
+    auto candidate = context.create_pipeline(new_code.data(), new_code.size() * 4, types, 8);
     auto copy = context.create_pipeline(dav2_copy_words_spv, dav2_copy_words_spv_size, 2, 4);
     constexpr std::uint16_t packed[7] = {0xb600, 0xb400, 0xb000, 0, 0x3000, 0x3400, 0x3600};
     for (unsigned columns : {1u, 17u, 401u, 1370u}) {
@@ -209,8 +205,7 @@ void flash_attention(dav2::VulkanContext& context, const std::vector<std::uint32
             context, fused, fused, output, {&output, &input}, p, {1, 1, 1}, {1, 1, 1},
             [&](unsigned which) {
                 if (which == 0)
-                    operators.attention_head64(output, input, p.tokens, p.heads, &scratch,
-                                               inferbridge::native::Precision::fp16);
+                    operators.attention_cooperative(output, input, p.tokens, p.heads, scratch);
                 else
                     context.dispatch(fused, {&output, &input}, &p, sizeof(p), (p.tokens + 15) / 16,
                                      p.heads);

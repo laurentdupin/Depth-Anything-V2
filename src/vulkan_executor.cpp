@@ -513,7 +513,7 @@ inferbridge::native::Precision execution_precision(
     const auto& device = context.compute_capabilities();
     return inferbridge::native::require_supported_precision(
         requested,
-        {device.fp16, device.packed_int8_dot},
+        {true, device.packed_int8_dot},
         Precision::fp32);
 }
 
@@ -544,7 +544,11 @@ public:
               track_resource_hazards(encoder)),
           precision_(execution_precision(context_, flags)),
           weights_(model_, context_, precision_),
-          operators_(context_, precision_ == inferbridge::native::Precision::int8),
+          operators_(
+              context_,
+              (flags & (DAV2_CREATE_FORCE_FP32 |
+                        DAV2_CREATE_FORCE_FP32_ATTENTION)) != 0
+                  ? inferbridge::native::Precision::fp32 : precision_),
           preprocessor_(context_),
           encoder_(
               encoder, context_, weights_, operators_,
@@ -604,13 +608,9 @@ public:
                 depth.buffer = std::move(resized);
             }
         };
+#if !defined(__ANDROID__)
         const std::uint64_t tokens =
             std::uint64_t(width / 14) * (height / 14) + 1;
-        // A whole-network command buffer can occupy Adreno for more than a
-        // second, starving the independent OpenXR graphics queue. Android
-        // keeps the same graph but submits its operators individually so the
-        // system scheduler can interleave compositor and Godot work.
-#if !defined(__ANDROID__)
         if (tokens <= 2000) {
             encoder_.prepare(
                 static_cast<std::uint32_t>(width),
@@ -623,8 +623,16 @@ public:
             run_graph();
         }
 #else
-        (void)tokens;
-        run_graph();
+        if (context_.device_name() == "Adreno (TM) 740") {
+            // Tune outside the sequence so the timings include completion.
+            // Short submissions let the OpenXR queue run between large
+            // matrix products without waiting on the CPU for every block.
+            encoder_.prepare(width, height);
+            dpt_.prepare(width / 14, height / 14);
+            context_.sequence_async({}, {}, run_graph, 1u, 2u).wait();
+        } else {
+            run_graph();
+        }
 #endif
         context_.download(
             depth.buffer,
@@ -719,7 +727,7 @@ public:
                 request.wait_fence_value);
             VulkanSemaphore signal = context_.import_d3d12_fence(
                 slot->shared.fence_handle, signal_value);
-            VulkanSubmission submission = context_.batch_async(
+            VulkanSubmission submission = context_.sequence_async(
                 std::move(wait),
                 std::move(signal),
                 [&] {
@@ -921,7 +929,7 @@ public:
                     ? request.signal_fence_handle
                     : reinterpret_cast<std::uintptr_t>(slot->shared.fence_handle)),
                 signal_value);
-            VulkanSubmission submission = context_.batch_async(
+            VulkanSubmission submission = context_.sequence_async(
                 std::move(wait),
                 std::move(signal),
                 [&] {

@@ -34,20 +34,30 @@ public:
     FeatureMap forward(EncoderOutput&& encoded);
 
 private:
-    void select_convolution_block(
+    enum class ConvolutionRoute { shared, native_fp16, cooperative };
+    void convolve_half(
+        ConvolutionRoute route,
+        VulkanBuffer& output, const VulkanBuffer& input,
+        const VulkanBuffer& half_weight, const VulkanBuffer& bias,
+        std::uint32_t width, std::uint32_t height,
+        std::uint32_t input_channels, std::uint32_t output_channels,
+        std::uint32_t kernel, std::uint32_t stride,
+        std::uint32_t padding, bool has_bias);
+    void select_convolution_route(
         std::uint32_t patch_width,
         std::uint32_t patch_height);
-    const VulkanBuffer& selected_weight(const std::string& name) const;
 
     FeatureMap conv(
-        FeatureMap&& input,
+        const FeatureMap& input,
         const std::string& weight,
         const std::string& bias,
         std::uint32_t output_channels,
         std::uint32_t kernel,
         std::uint32_t stride,
         std::uint32_t padding,
-        bool has_bias);
+        bool has_bias,
+        std::uint32_t activation = 0,
+        const VulkanBuffer* residual = nullptr);
     FeatureMap residual_unit(
         FeatureMap&& input,
         const std::string& prefix);
@@ -65,13 +75,8 @@ private:
     std::uint32_t features_ = 0;
     std::uint32_t project_channels_[4]{};
     VulkanBuffer zero_bias_;
-    bool convolution_block_selected_ = false;
-    bool convolution_block8_ = false;
-    bool convolution_half_weight_ = false;
-    bool convolution_native_fp16_ = false;
-    bool convolution_tiled_ = false;
-    bool convolution_cooperative_fp16_ = false;
-    bool stride2_tiled_ = false;
+    bool convolution_route_selected_ = false;
+    ConvolutionRoute convolution_route_ = ConvolutionRoute::shared;
     inferbridge::native::Precision precision_ =
         inferbridge::native::Precision::fp32;
     inferbridge::native::Precision refinement_precision_ =

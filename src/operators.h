@@ -4,13 +4,25 @@
 #include <inferbridge/native_harness_int8_workspace.h>
 #include "inferbridge/native_harness_precision.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <unordered_map>
 
 namespace dav2 {
 
+#include <inferbridge/vulkan/operators/attention_kernels.h>
+#include <inferbridge/vulkan/operators/convolution_kernels.h>
+#include <inferbridge/vulkan/operators/linear_kernels.h>
+
 class VulkanOperators {
 public:
-    explicit VulkanOperators(VulkanContext& context, bool preserve_quantized_order = false);
+    explicit VulkanOperators(
+        VulkanContext& context,
+        inferbridge::native::Precision attention_precision =
+            inferbridge::native::Precision::fp32);
+
+    LinearKernels& linear_kernels() { return linear_kernels_; }
 
     void linear(
         VulkanBuffer& output,
@@ -121,10 +133,14 @@ public:
         VulkanBuffer& output,
         const VulkanBuffer& qkv,
         std::uint32_t tokens,
+        std::uint32_t heads);
+    // FP16 attention for devices with cooperative matrices.
+    void attention_cooperative(
+        VulkanBuffer& output,
+        const VulkanBuffer& qkv,
+        std::uint32_t tokens,
         std::uint32_t heads,
-        VulkanBuffer* score_scratch = nullptr,
-        inferbridge::native::Precision precision =
-            inferbridge::native::Precision::fp32);
+        VulkanBuffer& scores);
 
     void prepare_tokens(
         VulkanBuffer& output,
@@ -172,23 +188,24 @@ public:
         std::uint32_t output_channels);
 
     void conv2d(
-        VulkanBuffer& output,
-        const VulkanBuffer& input,
-        const VulkanBuffer& weight,
-        const VulkanBuffer& bias,
-        std::uint32_t input_width,
-        std::uint32_t input_height,
-        std::uint32_t input_channels,
-        std::uint32_t output_channels,
-        std::uint32_t kernel,
-        std::uint32_t stride,
-        std::uint32_t padding,
-        bool has_bias,
-        bool block8 = false,
-        bool half_weight = false,
-        bool tiled = false,
-        bool stride2_tiled = true,
-        bool cooperative = false);
+        VulkanBuffer& output, const VulkanBuffer& input,
+        const VulkanBuffer& weight, const VulkanBuffer& bias,
+        std::uint32_t input_width, std::uint32_t input_height,
+        std::uint32_t input_channels, std::uint32_t output_channels,
+        std::uint32_t kernel, std::uint32_t stride,
+        std::uint32_t padding, bool has_bias, bool half_weight = false,
+        std::uint32_t batches = 1,
+        std::uint32_t activation = 0u,
+        const VulkanBuffer* residual = nullptr);
+    // FP16 weights: uses cooperative matrices where the device and the layer
+    // allow it (3x3 layers only when spatial is set), otherwise conv2d.
+    void conv2d_cooperative(
+        VulkanBuffer& output, const VulkanBuffer& input,
+        const VulkanBuffer& weight, const VulkanBuffer& bias,
+        std::uint32_t width, std::uint32_t height,
+        std::uint32_t input_channels, std::uint32_t output_channels,
+        std::uint32_t kernel, std::uint32_t stride,
+        std::uint32_t padding, bool has_bias, bool spatial);
     void conv2d_fp16(
         VulkanBuffer& output,
         const VulkanBuffer& input,
@@ -227,17 +244,8 @@ public:
         std::uint32_t input_channels,
         std::uint32_t output_channels,
         std::uint32_t kernel,
-        bool half_weight = false);
-    void conv_transpose_nonoverlap_fp16(
-        VulkanBuffer& output,
-        const VulkanBuffer& input,
-        const VulkanBuffer& half_weight,
-        const VulkanBuffer& bias,
-        std::uint32_t input_width,
-        std::uint32_t input_height,
-        std::uint32_t input_channels,
-        std::uint32_t output_channels,
-        std::uint32_t kernel);
+        bool half_weight = false,
+        std::uint32_t batches = 1);
     void conv_transpose_nonoverlap_int8(
         VulkanBuffer& output,
         const VulkanBuffer& input,
@@ -303,7 +311,9 @@ private:
         bool output_transposed,
         bool has_bias);
     VulkanContext& context_;
-    bool preserve_quantized_order_ = false;
+    ConvolutionKernels convolution_;
+    LinearKernels linear_kernels_;
+    AttentionKernels attention_kernels_;
     bool subgroup_reductions_ = false;
     inferbridge::native::Int8ActivationWorkspace<VulkanBuffer> int8_workspace_;
     inferbridge::native::ReusableDeviceBuffer<VulkanBuffer> fp16_workspace_;
@@ -338,17 +348,11 @@ private:
     VulkanPipeline layer_norm_;
     VulkanPipeline layer_norm_fp16_;
     VulkanPipeline add_scaled_;
-    VulkanPipeline bmm_;
-    VulkanPipeline bmm_score_half_;
-    VulkanPipeline bmm_value_half_;
-    VulkanPipeline bmm_score_fp16_;
     VulkanPipeline bmm_value_fp16_;
     VulkanPipeline bmm_score_coop_fp16_;
     VulkanPipeline conv2d_implicit_coop_fp16_;
-    VulkanPipeline softmax_lastdim_;
     VulkanPipeline softmax_lastdim_half_;
     VulkanPipeline prepare_tokens_;
-    VulkanPipeline prepare_tokens_fp16_;
     VulkanPipeline copy_class_token_;
     VulkanPipeline position_bicubic_;
     VulkanPipeline add_position_;
@@ -356,25 +360,8 @@ private:
     VulkanPipeline project_tokens_;
     VulkanPipeline project_tokens_half_;
     VulkanPipeline project_tokens_fp16_;
-    VulkanPipeline conv2d_;
-    VulkanPipeline conv2d_pointwise_gemm_;
-    VulkanPipeline conv2d_pointwise_gemm_half_;
     VulkanPipeline conv2d_pointwise_coop_workgroup_nv_fp16_;
-    VulkanPipeline conv2d_tiled16x8_;
-    VulkanPipeline conv2d_tiled16x8_half_;
-    VulkanPipeline conv2d_stride2_tiled8x8_;
-    VulkanPipeline conv2d_stride2_tiled8x8_half_;
-    VulkanPipeline conv2d8_;
-    VulkanPipeline conv2d_half_;
     VulkanPipeline conv2d_fp16_;
-    VulkanPipeline conv2d8_half_;
-    VulkanPipeline conv2d_tiled_;
-    VulkanPipeline conv2d8_tiled_;
-    VulkanPipeline conv2d_tiled_half_;
-    VulkanPipeline conv2d8_tiled_half_;
-    VulkanPipeline conv_transpose_nonoverlap_;
-    VulkanPipeline conv_transpose_nonoverlap_half_;
-    VulkanPipeline conv_transpose_nonoverlap_fp16_;
     VulkanPipeline im2col_quantize_int8_;
     VulkanPipeline conv_transpose_int8_;
     VulkanPipeline bilinear_align_true_;

@@ -51,7 +51,6 @@ if(DAV2_WITH_VULKAN)
                 "${SOURCE}" ${INFERBRIDGE_MODEL_SHADER_DEPENDENCIES}
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/indexing.h"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_tiled_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_vec4_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_coop_common.glsl"
@@ -65,8 +64,8 @@ if(DAV2_WITH_VULKAN)
                 "-DINPUT=${SPIRV}"
                 "-DOUTPUT=${HEADER}"
                 "-DVARIABLE=dav2_${NAME}_spv"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-            DEPENDS "${SPIRV}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                -P "${INFERBRIDGE_EMBED_SCRIPT}"
+            DEPENDS "${SPIRV}" "${INFERBRIDGE_EMBED_SCRIPT}"
             VERBATIM
         )
         set(DAV2_SHADER_HEADERS ${DAV2_SHADER_HEADERS} "${HEADER}" PARENT_SCOPE)
@@ -107,26 +106,27 @@ if(DAV2_WITH_VULKAN)
     dav2_compile_shader(layer_norm_fp16)
     dav2_compile_shader(add_scaled)
     dav2_compile_shader(prepare_tokens)
-    dav2_compile_shader(prepare_tokens_fp16)
     dav2_compile_shader(copy_class_token)
     dav2_compile_shader(position_bicubic)
     dav2_compile_shader(add_position)
     dav2_compile_shader(add)
-    dav2_compile_shader(bmm)
-    dav2_compile_shader(bmm_score_half)
-    dav2_compile_shader(bmm_value_half)
-    dav2_compile_shader(bmm_score_fp16)
     dav2_compile_shader(bmm_value_fp16)
     dav2_compile_shader(bmm_score_coop_fp16)
+    inferbridge_compile_convolution_shaders(
+        PREFIX dav2 GENERATED_DIR "${DAV2_GENERATED_DIR}"
+        OUT_VAR DAV2_SHADER_HEADERS)
+    inferbridge_compile_linear_shaders(
+        PREFIX dav2 GENERATED_DIR "${DAV2_GENERATED_DIR}"
+        OUT_VAR DAV2_SHADER_HEADERS)
+    inferbridge_compile_attention_shaders(
+        PREFIX dav2 GENERATED_DIR "${DAV2_GENERATED_DIR}"
+        OUT_VAR DAV2_SHADER_HEADERS)
     if(DAV2_BUILD_TOOLS)
         dav2_compile_shader(attention_coop_online_fp16)
         inferbridge_compile_native_support_shader(NAME copy_words PREFIX dav2
             GENERATED_DIR "${DAV2_GENERATED_DIR}"
-            EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
             OUT_VAR DAV2_SHADER_HEADERS)
     endif()
-    dav2_compile_shader(softmax_lastdim)
-    dav2_compile_shader(softmax_subgroup)
     if(DAV2_BUILD_TOOLS)
         dav2_compile_shader(softmax_subgroup_half)
     endif()
@@ -134,26 +134,9 @@ if(DAV2_WITH_VULKAN)
     dav2_compile_shader(project_tokens)
     dav2_compile_shader(project_tokens_half)
     dav2_compile_shader(project_tokens_fp16)
-    dav2_compile_shader(conv2d)
-    dav2_compile_shader(conv2d8)
-    dav2_compile_shader(conv2d_half)
     dav2_compile_shader(conv2d_fp16)
     dav2_compile_shader(conv2d_implicit_coop_fp16)
-    dav2_compile_shader(conv2d8_half)
-    dav2_compile_shader(conv2d_tiled)
-    dav2_compile_shader(conv2d_tiled16x8)
-    dav2_compile_shader(conv2d_tiled16x8_half)
-    dav2_compile_shader(conv2d_stride2_tiled8x8)
-    dav2_compile_shader(conv2d_stride2_tiled8x8_half)
-    dav2_compile_shader(conv2d_pointwise_gemm)
-    dav2_compile_shader(conv2d_pointwise_gemm_half)
     dav2_compile_shader(conv2d_pointwise_coop_workgroup_nv_fp16)
-    dav2_compile_shader(conv2d8_tiled)
-    dav2_compile_shader(conv2d_tiled_half)
-    dav2_compile_shader(conv2d8_tiled_half)
-    dav2_compile_shader(conv_transpose_nonoverlap)
-    dav2_compile_shader(conv_transpose_nonoverlap_half)
-    dav2_compile_shader(conv_transpose_nonoverlap_fp16)
     dav2_compile_shader(im2col_quantize_int8)
     dav2_compile_shader(conv_transpose_int8)
     dav2_compile_shader(bilinear_align_true)
@@ -251,7 +234,7 @@ install(TARGETS depth_anything_v2
 install(
     FILES
         include/depth_anything_v2.h
-        include/inferbridge_harness.h
+        "${INFERBRIDGE_HARNESS_HEADER}"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 
 if(DAV2_BUILD_TOOLS)

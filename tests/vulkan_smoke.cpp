@@ -85,10 +85,6 @@ int main(int argc, char** argv) {
             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         },
-        {
-            VK_ACCESS_SHADER_READ_BIT,
-            VK_ACCESS_SHADER_WRITE_BIT,
-        },
         16);
     struct Parameters {
         std::uint32_t count;
@@ -282,7 +278,7 @@ int main(int argc, char** argv) {
         operators.conv2d(
             gpu_conv_output, gpu_conv_input, gpu_conv_weight, gpu_conv_bias,
             input_width, input_height, input_channels, output_channels,
-            3, 2, 1, true, false, false, false, true);
+            3, 2, 1, true);
         std::vector<float> conv_output(
             output_width * output_height * output_channels);
         context.download(
@@ -610,13 +606,10 @@ int main(int argc, char** argv) {
     }
 
     if (context.compute_capabilities().fp16) {
-        operators.attention_head64(
-            gpu_attention,
-            gpu_qkv,
-            attention_tokens,
-            attention_heads,
-            nullptr,
-            inferbridge::native::Precision::fp16);
+        dav2::VulkanOperators half_operators(
+            context, inferbridge::native::Precision::fp16);
+        half_operators.attention_head64(
+            gpu_attention, gpu_qkv, attention_tokens, attention_heads);
         context.download(
             gpu_attention, merged.data(), merged.size() * sizeof(float));
         for (std::size_t index = 0; index < merged.size(); ++index) {

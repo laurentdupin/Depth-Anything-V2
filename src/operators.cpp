@@ -1,5 +1,8 @@
 #include "operators.h"
 
+#include <inferbridge/vulkan/operators/attention_shaders.h>
+#include <inferbridge/vulkan/operators/convolution_shaders.h>
+#include <inferbridge/vulkan/operators/linear_shaders.h>
 #include "add_scaled_spv.h"
 #include "add_spv.h"
 #include "add_position_spv.h"
@@ -8,37 +11,15 @@
 #include "normalize_relative_spv.h"
 #include "normalize_metric_spv.h"
 #include "reduce_minmax_spv.h"
-#include "bmm_spv.h"
-#include "bmm_score_half_spv.h"
-#include "bmm_value_half_spv.h"
-#include "bmm_score_fp16_spv.h"
 #include "bmm_value_fp16_spv.h"
 #include "bmm_score_coop_fp16_spv.h"
-#include "conv2d_spv.h"
-#include "conv2d_pointwise_gemm_spv.h"
-#include "conv2d_pointwise_gemm_half_spv.h"
 #include "conv2d_pointwise_coop_workgroup_nv_fp16_spv.h"
-#include "conv2d_tiled16x8_spv.h"
-#include "conv2d_tiled16x8_half_spv.h"
-#include "conv2d_stride2_tiled8x8_spv.h"
-#include "conv2d_stride2_tiled8x8_half_spv.h"
-#include "conv2d8_spv.h"
-#include "conv2d_half_spv.h"
 #include "conv2d_fp16_spv.h"
-#include "conv2d8_half_spv.h"
-#include "conv2d_tiled_spv.h"
-#include "conv2d8_tiled_spv.h"
-#include "conv2d_tiled_half_spv.h"
-#include "conv2d8_tiled_half_spv.h"
-#include "conv_transpose_nonoverlap_spv.h"
-#include "conv_transpose_nonoverlap_half_spv.h"
-#include "conv_transpose_nonoverlap_fp16_spv.h"
 #include "im2col_quantize_int8_spv.h"
 #include "conv_transpose_int8_spv.h"
 #include "gelu_spv.h"
 #include "layer_norm_spv.h"
 #include "layer_norm_subgroup_spv.h"
-#include "softmax_subgroup_spv.h"
 #include "conv2d_implicit_coop_fp16_spv.h"
 #include "layer_norm_subgroup_fp16_spv.h"
 #include "layer_norm_fp16_spv.h"
@@ -70,7 +51,6 @@
 #include "linear_int8_tiled_spv.h"
 #include "linear_coop_workgroup_nv_int8_transposed_spv.h"
 #include "prepare_tokens_spv.h"
-#include "prepare_tokens_fp16_spv.h"
 #include "copy_class_token_spv.h"
 #include "position_bicubic_spv.h"
 #include "project_tokens_spv.h"
@@ -78,7 +58,6 @@
 #include "project_tokens_fp16_spv.h"
 #include "relu_spv.h"
 #include "sigmoid_scale_spv.h"
-#include "softmax_lastdim_spv.h"
 #include "softmax_lastdim_half_spv.h"
 
 #include <cstdlib>
@@ -87,6 +66,8 @@
 #include <string>
 
 namespace dav2 {
+#include <inferbridge/vulkan/operators/patch_embedding.h>
+#include <inferbridge/vulkan/operators/reduce_range.h>
 namespace {
 
 std::uint32_t divide_up(std::uint32_t value, std::uint32_t divisor) {
@@ -119,10 +100,15 @@ void require_half_elements(
 
 }  // namespace
 
-VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized_order)
+VulkanOperators::VulkanOperators(
+    VulkanContext& context,
+    inferbridge::native::Precision attention_precision)
     : context_(context),
-      preserve_quantized_order_(preserve_quantized_order),
-      subgroup_reductions_(!preserve_quantized_order && context.compute_capabilities().subgroup_arithmetic),
+      convolution_(context, INFERBRIDGE_CONVOLUTION_SHADERS(dav2)),
+      linear_kernels_(context, INFERBRIDGE_LINEAR_SHADERS(dav2)),
+      attention_kernels_(
+          context, INFERBRIDGE_ATTENTION_SHADERS(dav2), attention_precision),
+      subgroup_reductions_(context.compute_capabilities().subgroup_arithmetic),
       linear_(context.create_pipeline(
           dav2_linear_spv, dav2_linear_spv_size, 4, 12)),
       linear16_(context.create_pipeline(
@@ -196,37 +182,16 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
           subgroup_reductions_ ? dav2_layer_norm_subgroup_spv_size : dav2_layer_norm_spv_size, 4, 12)),
       add_scaled_(context.create_pipeline(
           dav2_add_scaled_spv, dav2_add_scaled_spv_size, 4, 8)),
-      bmm_(context.create_pipeline(
-          dav2_bmm_spv, dav2_bmm_spv_size, 3, 36)),
-      bmm_score_half_(context.create_pipeline(
-          dav2_bmm_score_half_spv,
-          dav2_bmm_score_half_spv_size,
-          2,
-          8)),
-      bmm_value_half_(context.create_pipeline(
-          dav2_bmm_value_half_spv,
-          dav2_bmm_value_half_spv_size,
-          3,
-          8)),
-      softmax_lastdim_(context.create_pipeline(
-          subgroup_reductions_ ? dav2_softmax_subgroup_spv : dav2_softmax_lastdim_spv,
-          subgroup_reductions_ ? dav2_softmax_subgroup_spv_size : dav2_softmax_lastdim_spv_size,
-          2,
-          8)),
       softmax_lastdim_half_(context.create_pipeline(
           dav2_softmax_lastdim_half_spv,
           dav2_softmax_lastdim_half_spv_size,
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {
-              VK_ACCESS_SHADER_READ_BIT |
-              VK_ACCESS_SHADER_WRITE_BIT,
-          },
+          1,
           8)),
       prepare_tokens_(context.create_pipeline(
           dav2_prepare_tokens_spv,
           dav2_prepare_tokens_spv_size,
-          5,
-          20)),
+          2,
+          sizeof(PatchRowsParameters))),
       copy_class_token_(context.create_pipeline(
           dav2_copy_class_token_spv,
           dav2_copy_class_token_spv_size,
@@ -247,7 +212,7 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
           dav2_add_position_spv,
           dav2_add_position_spv_size,
           4,
-          16)),
+          20)),
       add_(context.create_pipeline(
           dav2_add_spv, dav2_add_spv_size, 3, 4)),
       project_tokens_(context.create_pipeline(
@@ -260,65 +225,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
           dav2_project_tokens_half_spv_size,
           4,
           16)),
-      conv2d_(context.create_pipeline(
-          dav2_conv2d_spv, dav2_conv2d_spv_size, 4, 40)),
-      conv2d_pointwise_gemm_(context.create_pipeline(
-          dav2_conv2d_pointwise_gemm_spv,
-          dav2_conv2d_pointwise_gemm_spv_size, 4, 40)),
-      conv2d_pointwise_gemm_half_(context.create_pipeline(
-          dav2_conv2d_pointwise_gemm_half_spv,
-          dav2_conv2d_pointwise_gemm_half_spv_size, 4, 40)),
-      conv2d_tiled16x8_(context.create_pipeline(
-          dav2_conv2d_tiled16x8_spv,
-          dav2_conv2d_tiled16x8_spv_size, 4, 40)),
-      conv2d_tiled16x8_half_(context.create_pipeline(
-          dav2_conv2d_tiled16x8_half_spv,
-          dav2_conv2d_tiled16x8_half_spv_size, 4, 40)),
-      conv2d_stride2_tiled8x8_(context.create_pipeline(
-          dav2_conv2d_stride2_tiled8x8_spv,
-          dav2_conv2d_stride2_tiled8x8_spv_size, 4, 40)),
-      conv2d_stride2_tiled8x8_half_(context.create_pipeline(
-          dav2_conv2d_stride2_tiled8x8_half_spv,
-          dav2_conv2d_stride2_tiled8x8_half_spv_size, 4, 40)),
-      conv2d8_(context.create_pipeline(
-          dav2_conv2d8_spv, dav2_conv2d8_spv_size, 4, 40)),
-      conv2d_half_(context.create_pipeline(
-          dav2_conv2d_half_spv, dav2_conv2d_half_spv_size, 4, 40)),
-      conv2d8_half_(context.create_pipeline(
-          dav2_conv2d8_half_spv,
-          dav2_conv2d8_half_spv_size,
-          4,
-          40)),
-      conv2d_tiled_(context.create_pipeline(
-          dav2_conv2d_tiled_spv,
-          dav2_conv2d_tiled_spv_size,
-          4,
-          40)),
-      conv2d8_tiled_(context.create_pipeline(
-          dav2_conv2d8_tiled_spv,
-          dav2_conv2d8_tiled_spv_size,
-          4,
-          40)),
-      conv2d_tiled_half_(context.create_pipeline(
-          dav2_conv2d_tiled_half_spv,
-          dav2_conv2d_tiled_half_spv_size,
-          4,
-          40)),
-      conv2d8_tiled_half_(context.create_pipeline(
-          dav2_conv2d8_tiled_half_spv,
-          dav2_conv2d8_tiled_half_spv_size,
-          4,
-          40)),
-      conv_transpose_nonoverlap_(context.create_pipeline(
-          dav2_conv_transpose_nonoverlap_spv,
-          dav2_conv_transpose_nonoverlap_spv_size,
-          4,
-          20)),
-      conv_transpose_nonoverlap_half_(context.create_pipeline(
-          dav2_conv_transpose_nonoverlap_half_spv,
-          dav2_conv_transpose_nonoverlap_half_spv_size,
-          4,
-          20)),
       bilinear_align_true_(context.create_pipeline(
           dav2_bilinear_align_true_spv,
           dav2_bilinear_align_true_spv_size,
@@ -335,8 +241,7 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
       reduce_minmax_(context.create_pipeline(
           dav2_reduce_minmax_spv, dav2_reduce_minmax_spv_size,
           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT}, 4)),
+           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, sizeof(ReduceRangeParameters))),
       normalize_relative_(context.create_pipeline(
           dav2_normalize_relative_spv,
           dav2_normalize_relative_spv_size, 2, 4)),
@@ -393,12 +298,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
         conv_transpose_int8_.set_debug_name("conv_transpose_int8");
     }
     if (context_.compute_capabilities().fp16) {
-        prepare_tokens_fp16_ = context_.create_pipeline(
-            dav2_prepare_tokens_fp16_spv,
-            dav2_prepare_tokens_fp16_spv_size, 5, 20);
-        bmm_score_fp16_ = context_.create_pipeline(
-            dav2_bmm_score_fp16_spv,
-            dav2_bmm_score_fp16_spv_size, 2, 8);
         bmm_value_fp16_ = context_.create_pipeline(
             dav2_bmm_value_fp16_spv,
             dav2_bmm_value_fp16_spv_size, 3, 8);
@@ -408,16 +307,9 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
         conv2d_fp16_ = context_.create_pipeline(
             dav2_conv2d_fp16_spv,
             dav2_conv2d_fp16_spv_size, 4, 40);
-        conv_transpose_nonoverlap_fp16_ = context_.create_pipeline(
-            dav2_conv_transpose_nonoverlap_fp16_spv,
-            dav2_conv_transpose_nonoverlap_fp16_spv_size, 4, 20);
-        prepare_tokens_fp16_.set_debug_name("prepare_tokens_fp16");
-        bmm_score_fp16_.set_debug_name("bmm_score_fp16");
         bmm_value_fp16_.set_debug_name("bmm_value_fp16");
         project_tokens_fp16_.set_debug_name("project_tokens_fp16");
         conv2d_fp16_.set_debug_name("conv2d_fp16");
-        conv_transpose_nonoverlap_fp16_.set_debug_name(
-            "conv_transpose_nonoverlap_fp16");
     }
     if (context_.compute_capabilities().cooperative_matrix_fp16) {
         conv2d_implicit_coop_fp16_ = context_.create_pipeline(
@@ -495,10 +387,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
     gelu_.set_debug_name("gelu");
     layer_norm_.set_debug_name(subgroup_reductions_ ? "layer_norm_subgroup" : "layer_norm");
     add_scaled_.set_debug_name("add_scaled");
-    bmm_.set_debug_name("bmm");
-    bmm_score_half_.set_debug_name("bmm_score_half");
-    bmm_value_half_.set_debug_name("bmm_value_half");
-    softmax_lastdim_.set_debug_name(subgroup_reductions_ ? "softmax_subgroup" : "softmax_lastdim");
     softmax_lastdim_half_.set_debug_name(
         "softmax_lastdim_half");
     prepare_tokens_.set_debug_name("prepare_tokens");
@@ -509,28 +397,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context, bool preserve_quantized
     project_tokens_.set_debug_name("project_tokens");
     project_tokens_half_.set_debug_name(
         "project_tokens_half");
-    conv2d_.set_debug_name("conv2d");
-    conv2d_pointwise_gemm_.set_debug_name(
-        "conv2d_pointwise_gemm");
-    conv2d_pointwise_gemm_half_.set_debug_name(
-        "conv2d_pointwise_gemm_half");
-    conv2d_tiled16x8_.set_debug_name("conv2d_tiled16x8");
-    conv2d_tiled16x8_half_.set_debug_name("conv2d_tiled16x8_half");
-    conv2d_stride2_tiled8x8_.set_debug_name(
-        "conv2d_stride2_tiled8x8");
-    conv2d_stride2_tiled8x8_half_.set_debug_name(
-        "conv2d_stride2_tiled8x8_half");
-    conv2d8_.set_debug_name("conv2d8");
-    conv2d_half_.set_debug_name("conv2d_half");
-    conv2d8_half_.set_debug_name("conv2d8_half");
-    conv2d_tiled_.set_debug_name("conv2d_tiled");
-    conv2d8_tiled_.set_debug_name("conv2d8_tiled");
-    conv2d_tiled_half_.set_debug_name("conv2d_tiled_half");
-    conv2d8_tiled_half_.set_debug_name("conv2d8_tiled_half");
-    conv_transpose_nonoverlap_.set_debug_name(
-        "conv_transpose_nonoverlap");
-    conv_transpose_nonoverlap_half_.set_debug_name(
-        "conv_transpose_nonoverlap_half");
     bilinear_align_true_.set_debug_name(
         "bilinear_align_true");
     bilinear_align_true_image_.set_debug_name(
@@ -1050,9 +916,19 @@ void VulkanOperators::attention_head64(
     VulkanBuffer& output,
     const VulkanBuffer& qkv,
     std::uint32_t tokens,
+    std::uint32_t heads) {
+    attention_kernels_.attend_joint(output, qkv, tokens, heads, 64u);
+}
+
+void VulkanOperators::attention_cooperative(
+    VulkanBuffer& output,
+    const VulkanBuffer& qkv,
+    std::uint32_t tokens,
     std::uint32_t heads,
-    VulkanBuffer* score_scratch,
-    inferbridge::native::Precision precision) {
+    VulkanBuffer& scores) {
+    if (!context_.compute_capabilities().cooperative_matrix_fp16) {
+        throw std::runtime_error("cooperative matrices are unavailable");
+    }
     if (tokens == 0 || heads == 0) {
         throw std::invalid_argument("invalid attention dimensions");
     }
@@ -1060,103 +936,29 @@ void VulkanOperators::attention_head64(
         std::uint64_t(tokens) * heads * 64;
     require_bytes(output, elements, "attention output");
     require_bytes(qkv, elements * 3, "QKV");
-    const std::uint64_t score_elements =
-        std::uint64_t(heads) * tokens * tokens;
-    const bool fp16 = precision == inferbridge::native::Precision::fp16;
-    const std::uint64_t score_bytes = fp16
-        ? std::uint64_t(heads) * tokens *
-            ((std::uint64_t(tokens) + 1) / 2) *
-            sizeof(std::uint32_t)
-        : score_elements * sizeof(float);
-    VulkanBuffer owned_scores;
-    if (score_scratch == nullptr) {
-        owned_scores = context_.create_device_buffer(score_bytes);
-        score_scratch = &owned_scores;
-    } else if (score_scratch->size() < score_bytes) {
-        throw std::invalid_argument(
-            "attention score scratch Vulkan buffer is too small");
-    } else if (!fp16) {
-        require_bytes(
-            *score_scratch, score_elements, "attention score scratch");
-    }
-    VulkanBuffer& scores = *score_scratch;
-    if (fp16) {
-        struct HalfParameters {
-            std::uint32_t tokens;
-            std::uint32_t heads;
-        } parameters{tokens, heads};
-        const bool cooperative =
-            context_.compute_capabilities().cooperative_matrix_fp16 && !preserve_quantized_order_;
-        context_.dispatch(
-            cooperative ? bmm_score_coop_fp16_ : bmm_score_fp16_,
-            {&scores, &qkv},
-            &parameters,
-            sizeof(parameters),
-            cooperative ? divide_up(tokens, 32)
-                : divide_up(divide_up(tokens, 4), 8),
-            cooperative ? divide_up(tokens, 64)
-                : divide_up(divide_up(tokens, 8), 8),
-            heads);
-        struct SoftmaxParameters {
-            std::uint32_t rows;
-            std::uint32_t columns;
-        } softmax_parameters{heads * tokens, tokens};
-        context_.dispatch(
-            softmax_lastdim_half_,
-            {&scores},
-            &softmax_parameters,
-            sizeof(softmax_parameters),
-            softmax_parameters.rows);
-        context_.dispatch(
-            bmm_value_fp16_,
-            {&output, &scores, &qkv},
-            &parameters,
-            sizeof(parameters),
-            divide_up(divide_up(64, 4), 8),
-            divide_up(divide_up(tokens, 8), 8),
-            heads);
-        return;
-    }
-    struct BmmParameters {
-        std::uint32_t rows;
-        std::uint32_t columns;
-        std::uint32_t inner;
-        std::uint32_t batches;
-        std::uint32_t weight_transposed;
-        std::uint32_t output_token_major;
-        std::uint32_t qkv_embedding;
-        std::uint32_t input_qkv_query;
-        std::uint32_t weight_qkv_kind;
-    } score_parameters{
-        tokens, tokens, 64, heads, 0, 0, heads * 64, 1, 1};
+    require_half_elements(
+        scores, std::uint64_t(heads) * tokens * ((tokens + 1u) / 2u * 2u),
+        "attention score scratch");
+    struct Parameters {
+        std::uint32_t tokens;
+        std::uint32_t heads;
+    } parameters{tokens, heads};
     context_.dispatch(
-        bmm_,
-        {&scores, &qkv, &qkv},
-        &score_parameters,
-        sizeof(score_parameters),
-        divide_up(divide_up(tokens, 4), 8),
-        divide_up(divide_up(tokens, 8), 8),
-        heads);
+        bmm_score_coop_fp16_, {&scores, &qkv},
+        &parameters, sizeof(parameters),
+        divide_up(tokens, 32), divide_up(tokens, 64), heads);
     struct SoftmaxParameters {
         std::uint32_t rows;
         std::uint32_t columns;
     } softmax_parameters{heads * tokens, tokens};
     context_.dispatch(
-        softmax_lastdim_,
-        {&scores, &scores},
-        &softmax_parameters,
-        sizeof(softmax_parameters),
+        softmax_lastdim_half_, {&scores},
+        &softmax_parameters, sizeof(softmax_parameters),
         softmax_parameters.rows);
-    BmmParameters value_parameters{
-        tokens, 64, tokens, heads, 0, 1, heads * 64, 0, 2};
     context_.dispatch(
-        bmm_,
-        {&output, &scores, &qkv},
-        &value_parameters,
-        sizeof(value_parameters),
-        divide_up(divide_up(64, 4), 8),
-        divide_up(divide_up(tokens, 8), 8),
-        heads);
+        bmm_value_fp16_, {&output, &scores, &qkv},
+        &parameters, sizeof(parameters),
+        2u, divide_up(divide_up(tokens, 8), 8), heads);
 }
 
 void VulkanOperators::prepare_tokens(
@@ -1177,6 +979,10 @@ void VulkanOperators::prepare_tokens(
         input_width % 14 != 0 || input_height % 14 != 0 ||
         embedding == 0) {
         throw std::invalid_argument("invalid patch embedding dimensions");
+    }
+    if (precision == inferbridge::native::Precision::fp16 &&
+        !context_.supports_float16()) {
+        precision = inferbridge::native::Precision::fp32;
     }
     const std::uint32_t patch_width = input_width / 14;
     const std::uint32_t patch_height = input_height / 14;
@@ -1203,21 +1009,6 @@ void VulkanOperators::prepare_tokens(
     require_bytes(
         position, std::uint64_t(1370) * embedding, "position");
     require_bytes(output, tokens * embedding, "token output");
-    struct Parameters {
-        std::uint32_t input_width;
-        std::uint32_t input_height;
-        std::uint32_t patch_width;
-        std::uint32_t patch_height;
-        std::uint32_t embedding;
-    } parameters{
-        input_width,
-        input_height,
-        patch_width,
-        patch_height,
-        embedding,
-    };
-    VulkanBuffer interpolated =
-        context_.create_device_buffer(tokens * embedding * sizeof(float));
     if (precision == inferbridge::native::Precision::int8) {
         const std::uint32_t spatial = patch_width * patch_height;
         constexpr std::uint32_t patch_columns = 3u * 14u * 14u;
@@ -1258,102 +1049,25 @@ void VulkanOperators::prepare_tokens(
             patch_int8_scales, patch_bias, spatial, patch_columns,
             embedding, 1u, static_cast<std::uint32_t>(tokens), false, true);
     } else {
-        const VulkanBuffer& selected_weight =
-            precision == inferbridge::native::Precision::fp16
-            ? patch_half_weight : patch_weight;
-        VulkanPipeline& pipeline =
-            precision == inferbridge::native::Precision::fp16
-            ? prepare_tokens_fp16_ : prepare_tokens_;
-        context_.dispatch(
-            pipeline,
-            {&output, &image, &selected_weight, &patch_bias, &class_token},
-            &parameters, sizeof(parameters),
-            divide_up(embedding, 8),
-            divide_up(static_cast<std::uint32_t>(tokens), 8));
+        embed_patches(
+            context_, prepare_tokens_, output, image, class_token,
+            input_width, input_height, 14, embedding, 1,
+            [&](VulkanBuffer& result, const VulkanBuffer& rows,
+                std::uint32_t count, std::uint32_t columns) {
+                if (precision == inferbridge::native::Precision::fp16) {
+                    linear_kernels().multiply_half(
+                        result, rows, patch_half_weight, patch_bias, count,
+                        columns, embedding, false);
+                } else {
+                    multiply_wide(
+                        *this, result, rows, patch_weight, patch_bias, count,
+                        columns, embedding, 0);
+                }
+            });
     }
-    struct BufferMetadata {
-        std::uint32_t logical_sizes[4];
-        std::uint32_t logical_strides[4];
-        std::uint32_t physical_strides[4];
-        std::uint32_t info[4];
-    };
-    const std::uint32_t spatial = patch_width * patch_height;
-    const BufferMetadata output_metadata{
-        {patch_width, patch_height, embedding, 1},
-        {1, patch_width, spatial, spatial * embedding},
-        {1, patch_width, spatial, spatial * embedding},
-        {4, spatial * embedding, spatial * embedding, 0},
-    };
-    const BufferMetadata input_metadata{
-        {37, 37, embedding, 1},
-        {1, 37, 37 * 37, 37 * 37 * embedding},
-        {embedding, 37 * embedding, 1, 1370 * embedding},
-        {4, 1369 * embedding, 1370 * embedding, embedding},
-    };
-    struct PositionBlock {
-        std::int32_t info[4];
-        float scale[4];
-    };
-    const PositionBlock position_block{
-        {36, 36,
-         static_cast<std::int32_t>(patch_width),
-         static_cast<std::int32_t>(patch_height)},
-        {
-            patch_width == 37 && patch_height == 37
-                ? 1.0f
-                : static_cast<float>(
-                    1.0 /
-                    ((static_cast<double>(patch_width) + 0.1) / 37.0)),
-            patch_width == 37 && patch_height == 37
-                ? 1.0f
-                : static_cast<float>(
-                    1.0 /
-                    ((static_cast<double>(patch_height) + 0.1) / 37.0)),
-            0.0f,
-            0.0f,
-        },
-    };
-    VulkanBuffer output_metadata_buffer =
-        context_.create_host_buffer(sizeof(output_metadata));
-    VulkanBuffer input_metadata_buffer =
-        context_.create_host_buffer(sizeof(input_metadata));
-    VulkanBuffer position_block_buffer =
-        context_.create_host_buffer(sizeof(position_block));
-    context_.write_host(
-        output_metadata_buffer, &output_metadata, sizeof(output_metadata));
-    context_.write_host(
-        input_metadata_buffer, &input_metadata, sizeof(input_metadata));
-    context_.write_host(
-        position_block_buffer, &position_block, sizeof(position_block));
-    context_.dispatch(
-        position_bicubic_,
-        {
-            &interpolated,
-            &output_metadata_buffer,
-            &position,
-            &input_metadata_buffer,
-            &position_block_buffer,
-        },
-        nullptr,
-        0,
-        divide_up(spatial * embedding, 256));
-    struct AddPositionParameters {
-        std::uint32_t patch_width;
-        std::uint32_t patch_height;
-        std::uint32_t embedding;
-        std::uint32_t count;
-    } add_parameters{
-        patch_width,
-        patch_height,
-        embedding,
-        static_cast<std::uint32_t>(tokens * embedding),
-    };
-    context_.dispatch(
-        add_position_,
-        {&output, &output, &interpolated, &position},
-        &add_parameters,
-        sizeof(add_parameters),
-        divide_up(add_parameters.count, 256));
+    add_interpolated_position(
+        context_, position_bicubic_, add_position_, output, position,
+        patch_width, patch_height, embedding, 1);
 }
 
 #include <inferbridge/vulkan/operators/vulkan_operators_project_tokens_variant_3.h>
@@ -1433,98 +1147,22 @@ void VulkanOperators::project_tokens_int8(
         bias, spatial, embedding, output_channels, 0u, spatial, true, true);
 }
 
-void VulkanOperators::conv2d(
-    VulkanBuffer& output,
-    const VulkanBuffer& input,
-    const VulkanBuffer& weight,
-    const VulkanBuffer& bias,
-    std::uint32_t input_width,
-    std::uint32_t input_height,
-    std::uint32_t input_channels,
-    std::uint32_t output_channels,
-    std::uint32_t kernel,
-    std::uint32_t stride,
-    std::uint32_t padding,
-    bool has_bias,
-    bool block8,
-    bool half_weight,
-    bool tiled,
-    bool allow_stride2_tiled,
-    bool cooperative) {
-    if (input_width == 0 || input_height == 0 || input_channels == 0 ||
-        output_channels == 0 || kernel == 0 || stride == 0 ||
-        input_width + 2 * padding < kernel ||
-        input_height + 2 * padding < kernel) {
-        throw std::invalid_argument("invalid convolution dimensions");
-    }
-    const std::uint32_t output_width =
-        (input_width + 2 * padding - kernel) / stride + 1;
-    const std::uint32_t output_height =
-        (input_height + 2 * padding - kernel) / stride + 1;
-    require_bytes(
-        input,
-        std::uint64_t(input_width) * input_height * input_channels,
-        "convolution input");
-    const std::uint64_t weight_elements =
-        std::uint64_t(output_channels) * input_channels * kernel * kernel;
-    if (half_weight) {
-        require_half_elements(
-            weight, weight_elements, "convolution weight");
-    } else {
-        require_bytes(weight, weight_elements, "convolution weight");
-    }
-    require_bytes(bias, has_bias ? output_channels : 1, "convolution bias");
-    require_bytes(
-        output,
-        std::uint64_t(output_width) * output_height * output_channels,
-        "convolution output");
-    struct Parameters {
-        std::uint32_t input_width;
-        std::uint32_t input_height;
-        std::uint32_t input_channels;
-        std::uint32_t output_width;
-        std::uint32_t output_height;
-        std::uint32_t output_channels;
-        std::uint32_t kernel;
-        std::uint32_t stride;
-        std::int32_t padding;
-        std::uint32_t has_bias;
-    } parameters{
-        input_width, input_height, input_channels,
-        output_width, output_height, output_channels,
-        kernel, stride, static_cast<std::int32_t>(padding),
-        has_bias ? 1u : 0u,
-    };
-    const bool use_tiled =
-        tiled && kernel == 3 && stride == 1 && padding == 1 &&
-        output_width == input_width && output_height == input_height;
-    const char* disable_half_specialized =
-        std::getenv("DAV2_DISABLE_FP16_SPECIALIZED_CONV");
-    const bool allow_half_specialized =
-        disable_half_specialized == nullptr ||
-        disable_half_specialized[0] == '\0' ||
-        disable_half_specialized[0] == '0';
-    const bool specialized_weight = !half_weight || allow_half_specialized;
-    const bool use_tiled16x8 = use_tiled && !block8 && specialized_weight;
-    const bool pointwise =
-        specialized_weight && kernel == 1 && stride == 1 && padding == 0 &&
-        output_width == input_width && output_height == input_height;
-    const char* disable_pointwise_matrix2 =
-        std::getenv("DAV2_DISABLE_MATRIX2_POINTWISE_CONV");
-    const bool pointwise_matrix2 = pointwise && half_weight &&
-        context_.compute_capabilities().cooperative_matrix_workgroup_nv &&
-        std::uint64_t(output_width) * output_height >= 128 &&
-        (std::uint64_t(output_width) * output_height) % 32 == 0 &&
-        input_channels % 16 == 0 && output_channels % 32 == 0 &&
-        (disable_pointwise_matrix2 == nullptr ||
-         disable_pointwise_matrix2[0] == '\0' ||
-         disable_pointwise_matrix2[0] == '0');
-    const bool stride2_tiled =
-        specialized_weight && allow_stride2_tiled && kernel == 3 &&
-        stride == 2 && padding == 1 && input_channels <= 384 &&
-        output_channels <= 384;
-    if (pointwise_matrix2) {
-        const std::uint32_t rows = output_width * output_height;
+#include <inferbridge/vulkan/operators/vulkan_operators_conv2d.h>
+
+void VulkanOperators::conv2d_cooperative(
+    VulkanBuffer& output, const VulkanBuffer& input,
+    const VulkanBuffer& weight, const VulkanBuffer& bias,
+    std::uint32_t width, std::uint32_t height,
+    std::uint32_t input_channels, std::uint32_t output_channels,
+    std::uint32_t kernel, std::uint32_t stride,
+    std::uint32_t padding, bool has_bias, bool spatial) {
+    const auto& capabilities = context_.compute_capabilities();
+    const std::uint64_t pixels = std::uint64_t(width) * height;
+    if (kernel == 1 && stride == 1 && padding == 0 &&
+        capabilities.cooperative_matrix_workgroup_nv &&
+        pixels >= 128 && pixels % 32 == 0 &&
+        input_channels % 16 == 0 && output_channels % 32 == 0) {
+        const std::uint32_t rows = width * height;
         VulkanBuffer& packed_input = fp16_workspace_.ensure(
             std::uint64_t(rows) * input_channels * sizeof(std::uint16_t),
             [this](std::uint64_t bytes) {
@@ -1548,49 +1186,28 @@ void VulkanOperators::conv2d(
             divide_up(output_channels, 32), divide_up(rows, 32));
         return;
     }
-    if (cooperative && half_weight && specialized_weight &&
-        context_.compute_capabilities().cooperative_matrix_fp16 &&
-        kernel == 3 && stride == 1 && padding == 1 && input_channels % 4 == 0 &&
-        output_channels >= 32 && std::uint64_t(output_width) * output_height >= 64) {
+    if (spatial && capabilities.cooperative_matrix_fp16 &&
+        kernel == 3 && stride == 1 && padding == 1 &&
+        input_channels % 4 == 0 && output_channels >= 32 && pixels >= 64) {
+        struct Parameters {
+            std::uint32_t input_width, input_height, input_channels;
+            std::uint32_t output_width, output_height, output_channels;
+            std::uint32_t kernel, stride;
+            std::int32_t padding;
+            std::uint32_t has_bias;
+        } parameters{
+            width, height, input_channels, width, height, output_channels,
+            kernel, stride, static_cast<std::int32_t>(padding),
+            has_bias ? 1u : 0u};
         context_.dispatch(
             conv2d_implicit_coop_fp16_, {&output, &input, &weight, &bias},
             &parameters, sizeof(parameters), divide_up(output_channels, 32),
-            divide_up(output_width * output_height, 64));
+            divide_up(width * height, 64));
         return;
     }
-    VulkanPipeline& pipeline =
-        pointwise
-        ? (half_weight
-            ? conv2d_pointwise_gemm_half_
-            : conv2d_pointwise_gemm_)
-        : stride2_tiled
-        ? (half_weight
-            ? conv2d_stride2_tiled8x8_half_
-            : conv2d_stride2_tiled8x8_)
-        : (use_tiled16x8
-        ? (half_weight ? conv2d_tiled16x8_half_ : conv2d_tiled16x8_)
-        : (use_tiled
-        ? (half_weight
-            ? (block8 ? conv2d8_tiled_half_ : conv2d_tiled_half_)
-            : (block8 ? conv2d8_tiled_ : conv2d_tiled_))
-        : (half_weight
-            ? (block8 ? conv2d8_half_ : conv2d_half_)
-            : (block8 ? conv2d8_ : conv2d_))));
-    context_.dispatch(
-        pipeline,
-        {&output, &input, &weight, &bias},
-        &parameters,
-        sizeof(parameters),
-        pointwise ? divide_up(output_width * output_height, 32)
-            : divide_up(output_width, use_tiled16x8 ? 16 : 8),
-        pointwise ? divide_up(output_channels, 32)
-            : divide_up(output_height, 8),
-        pointwise ? 1
-            : stride2_tiled
-                ? divide_up(output_channels, 8)
-            : divide_up(
-                output_channels,
-                (block8 || use_tiled16x8) ? 8 : 4));
+    conv2d(
+        output, input, weight, bias, width, height, input_channels,
+        output_channels, kernel, stride, padding, has_bias, true);
 }
 
 void VulkanOperators::conv2d_fp16(
@@ -1723,53 +1340,7 @@ void VulkanOperators::conv2d_int8(
         bias, rows, inner, output_channels, 0u, rows, true, has_bias);
 }
 
-#include <inferbridge/vulkan/operators/vulkan_operators_conv_transpose_nonoverlap_variant_3.h>
-
-void VulkanOperators::conv_transpose_nonoverlap_fp16(
-    VulkanBuffer& output,
-    const VulkanBuffer& input,
-    const VulkanBuffer& half_weight,
-    const VulkanBuffer& bias,
-    std::uint32_t input_width,
-    std::uint32_t input_height,
-    std::uint32_t input_channels,
-    std::uint32_t output_channels,
-    std::uint32_t kernel) {
-    if (!context_.compute_capabilities().fp16) {
-        throw std::runtime_error(
-            "native FP16 transposed convolution is unavailable");
-    }
-    if (input_width == 0 || input_height == 0 || input_channels == 0 ||
-        output_channels == 0 || kernel == 0) {
-        throw std::invalid_argument("invalid FP16 transposed convolution");
-    }
-    const std::uint32_t output_width = input_width * kernel;
-    const std::uint32_t output_height = input_height * kernel;
-    require_bytes(
-        input, std::uint64_t(input_width) * input_height * input_channels,
-        "transposed convolution input");
-    require_half_elements(
-        half_weight,
-        std::uint64_t(input_channels) * output_channels * kernel * kernel,
-        "transposed convolution weight");
-    require_bytes(bias, output_channels, "transposed convolution bias");
-    require_bytes(
-        output, std::uint64_t(output_width) * output_height * output_channels,
-        "transposed convolution output");
-    struct Parameters {
-        std::uint32_t input_width;
-        std::uint32_t input_height;
-        std::uint32_t input_channels;
-        std::uint32_t output_channels;
-        std::uint32_t kernel;
-    } parameters{
-        input_width, input_height, input_channels, output_channels, kernel};
-    context_.dispatch(
-        conv_transpose_nonoverlap_fp16_,
-        {&output, &input, &half_weight, &bias},
-        &parameters, sizeof(parameters), divide_up(output_width, 8),
-        divide_up(output_height, 8), output_channels);
-}
+#include <inferbridge/vulkan/operators/vulkan_operators_conv_transpose_nonoverlap.h>
 
 void VulkanOperators::conv_transpose_nonoverlap_int8(
     VulkanBuffer& output,
@@ -1852,8 +1423,7 @@ void VulkanOperators::reduce_minmax(
     if (count == 0) throw std::invalid_argument("empty depth reduction");
     require_bytes(input, count, "depth reduction input");
     require_bytes(range, 2, "depth reduction range");
-    context_.dispatch(
-        reduce_minmax_, {&input, &range}, &count, sizeof(count), 1);
+    reduce_range(context_, reduce_minmax_, input, range, count);
 }
 
 void VulkanOperators::normalize_relative(
