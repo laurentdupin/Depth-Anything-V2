@@ -517,6 +517,7 @@ VulkanContext::VulkanContext(
         profile_environment[0] != '0' &&
         family->timestampValidBits != 0;
     configure_batch_profile("DAV2_VULKAN_PROFILE");
+    sequence_timestamps_supported_ = family->timestampValidBits != 0;
     timestamp_period_ns_ = properties.limits.timestampPeriod;
     max_uniform_buffer_range_ = properties.limits.maxUniformBufferRange;
 

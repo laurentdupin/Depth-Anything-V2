@@ -608,32 +608,14 @@ public:
                 depth.buffer = std::move(resized);
             }
         };
-#if !defined(__ANDROID__)
-        const std::uint64_t tokens =
-            std::uint64_t(width / 14) * (height / 14) + 1;
-        if (tokens <= 2000) {
-            encoder_.prepare(
-                static_cast<std::uint32_t>(width),
-                static_cast<std::uint32_t>(height));
-            dpt_.prepare(
-                static_cast<std::uint32_t>(width / 14),
-                static_cast<std::uint32_t>(height / 14));
-            context_.batch(run_graph);
-        } else {
-            run_graph();
-        }
-#else
-        if (context_.device_name() == "Adreno (TM) 740") {
-            // Tune outside the sequence so the timings include completion.
-            // Short submissions let the OpenXR queue run between large
-            // matrix products without waiting on the CPU for every block.
-            encoder_.prepare(width, height);
-            dpt_.prepare(width / 14, height / 14);
-            context_.sequence_async({}, {}, run_graph, 1u, 2u).wait();
-        } else {
-            run_graph();
-        }
-#endif
+        // Kernel selection times the GPU, so it cannot run inside the graph.
+        encoder_.prepare(
+            static_cast<std::uint32_t>(width),
+            static_cast<std::uint32_t>(height));
+        dpt_.prepare(
+            static_cast<std::uint32_t>(width / 14),
+            static_cast<std::uint32_t>(height / 14));
+        context_.run_graph(run_graph);
         context_.download(
             depth.buffer,
             output,
